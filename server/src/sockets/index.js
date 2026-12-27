@@ -1,66 +1,50 @@
 import { Server as SocketIOServer } from 'socket.io';
-import jwt from 'jsonwebtoken';
+import { verifyToken } from '../middleware/auth.js';
 
-let io = null;
-
-export const initSocket = (httpServer, allowedOrigins) => {
-    io = new SocketIOServer(httpServer, {
+/**
+ * Real-time updates. Only signed-in users can connect; each one joins a room
+ * for their own id and one for their role, and events are sent to rooms, never
+ * to everyone, unless the payload is safe for any signed-in user.
+ */
+export function createRealtime({ httpServer, config, prisma, logger }) {
+    const io = new SocketIOServer(httpServer, {
         cors: {
-            origin: (origin, callback) => {
-                if (!origin || allowedOrigins.includes(origin)) {
-                    callback(null, true);
-                } else {
-                    callback(new Error(`Socket CORS blocked origin: ${origin}`));
-                }
-            },
-            methods: ['GET', 'POST', 'PATCH'],
-            credentials: true,
+            origin: (origin, callback) => callback(null, !origin || config.clientOrigins.includes(origin)),
+            methods: ['GET', 'POST'],
         },
+        maxHttpBufferSize: 10_000,
     });
-    io.use((socket, next) => {
-        const token = socket.handshake.auth.token;
-        if (!token) {
-            return next();
-        }
-        try {
-            const secret = process.env.JWT_SECRET || 'super_secret_jwt_key_rfq_marketplace_2026';
-            const decoded = jwt.verify(token, secret);
-            socket.data.user = decoded;
-            next();
-        } catch (err) {
-            next(new Error('Authentication error'));
-        }
-    });
-    io.on('connection', (socket) => {
-    const user = socket.data.user;
 
-    if (user) {
-        console.log(
-            `Socket connected: user=${user.id}, role=${user.role}, socket=${socket.id}`
-        );
-        socket.join(`user_${user.id}`);
-        socket.join(`role_${user.role}`);
-    }
-    socket.on('disconnect', (reason) => {
-        console.log(
-            `Socket disconnected: ${socket.id}, reason=${reason}`
-        );
+    io.use(async (socket, next) => {
+        const token = socket.handshake.auth?.token;
+        if (!token) return next(new Error('Authentication error'));
+        try {
+            const claims = verifyToken(token, config.auth);
+            const user = await prisma.user.findUnique({ where: { id: claims.id }, select: { id: true, role: true } });
+            if (!user) return next(new Error('Authentication error'));
+            socket.data.user = user;
+            return next();
+        } catch {
+            return next(new Error('Authentication error'));
+        }
     });
-});
-    return io;
-};
-export const sendToUser = (userId, event, data) => {
-    if (io) {
-        io.to(`user_${userId}`).emit(event, data);
-    }
-};
-export const broadcastRole = (role, event, data) => {
-    if (io) {
-        io.to(`role_${role}`).emit(event, data);
-    }
-};
-export const broadcastAll = (event, data) => {
-    if (io) {
-        io.emit(event, data);
-    }
-};
+
+    io.on('connection', (socket) => {
+        const { id, role } = socket.data.user;
+        socket.join(`user_${id}`);
+        socket.join(`role_${role}`);
+        logger.debug('socket connected', { user_id: id, role });
+        socket.on('disconnect', (reason) => logger.debug('socket disconnected', { user_id: id, reason }));
+    });
+
+    return {
+        io,
+        sendToUser: (userId, event, data) => io.to(`user_${userId}`).emit(event, data),
+        broadcastRole: (role, event, data) => io.to(`role_${role}`).emit(event, data),
+        broadcastAll: (event, data) => io.emit(event, data),
+        close: () =>
+            new Promise((resolve) => {
+                io.close(() => resolve());
+            }),
+    };
+}

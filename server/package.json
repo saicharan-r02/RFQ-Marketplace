@@ -1,29 +1,42 @@
 {
-    "name": "rfq-server",
-    "version": "1.0.0",
-    "type": "module",
-    "description": "B2B RFQ Marketplace Backend API with Socket.io & SQLite",
-    "main": "src/index.js",
-    "scripts": {
-        "dev": "node --watch src/index.js",
-        "start": "node src/index.js",
-        "build": "echo \"Backend build not required for this Express/Prisma project.\"",
-        "prisma:generate": "prisma generate",
-        "prisma:push": "prisma db push",
-        "prisma:studio": "prisma studio",
-        "seed": "node prisma/seed.js"
-    },
-    "dependencies": {
-        "@prisma/client": "6.19.3",
-        "bcryptjs": "^3.0.2",
-        "cors": "^2.8.5",
-        "dotenv": "^16.4.7",
-        "express": "^4.21.2",
-        "jsonwebtoken": "^9.0.2",
-        "socket.io": "^4.8.1",
-        "zod": "^3.24.2"
-    },
-    "devDependencies": {
-        "prisma": "6.19.3"
-    }
+  "name": "rfq-server",
+  "version": "2.0.0",
+  "type": "module",
+  "description": "RFQ Marketplace API: Express, PostgreSQL (Prisma client), Socket.io",
+  "main": "src/index.js",
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js",
+    "migrate": "node scripts/migrate.js",
+    "seed": "node prisma/seed.js",
+    "healthcheck": "node scripts/healthcheck.js",
+    "lint": "eslint .",
+    "test": "node --test --test-concurrency=1 \"tests/**/*.test.js\"",
+    "test:unit": "node --test \"tests/unit/*.test.js\"",
+    "prisma:generate": "prisma generate",
+    "postinstall": "prisma generate"
+  },
+  "dependencies": {
+    "@prisma/adapter-pg": "^6.19.3",
+    "@prisma/client": "6.19.3",
+    "bcryptjs": "^3.0.2",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "helmet": "^8.3.1",
+    "jsonwebtoken": "^9.0.2",
+    "pg": "^8.23.1",
+    "prisma": "6.19.3",
+    "socket.io": "^4.8.1",
+    "zod": "^3.24.2"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "private": true,
+  "devDependencies": {
+    "@eslint/js": "^9.39.5",
+    "eslint": "^9.39.5",
+    "globals": "^17.15.0",
+    "socket.io-client": "^4.8.4"
+  }
 }

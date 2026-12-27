@@ -1,53 +1,76 @@
-import express from 'express';
-import http from 'http';
-import cors from 'cors';
-import dotenv from 'dotenv';
-import { initSocket } from './sockets/index.js';
-import { errorHandler } from './middleware/errorHandler.js';
-import authRoutes from './routes/authRoutes.js';
-import rfqRoutes from './routes/rfqRoutes.js';
-import quotationRoutes from './routes/quotationRoutes.js';
-dotenv.config();
+import { loadDotEnv } from './env.js';
+import { loadConfig, ConfigError } from './config.js';
+import { createLogger, serializeError } from './logger.js';
+import { createDb, createMigrationPool } from './lib/db.js';
+import { migrate } from './lib/migrate.js';
+import { createApp } from './app.js';
 
-const app = express();
-const server = http.createServer(app);
+loadDotEnv();
 
-const PORT = process.env.PORT || 5000;
-const CLIENT_URL = process.env.CLIENT_URL || 'http://localhost:5173';
-const allowedOrigins = CLIENT_URL.split(',').map((origin) => origin.trim()).filter(Boolean);
+let config;
+try {
+    config = loadConfig();
+} catch (err) {
+    if (err instanceof ConfigError) {
+        process.stderr.write(`${err.message}\n`);
+        process.exit(1);
+    }
+    throw err;
+}
 
-app.use(cors({
-    origin: (origin, callback) => {
-        if (!origin || allowedOrigins.includes(origin)) {
-            callback(null, true);
-        } else {
-            callback(new Error(`CORS blocked origin: ${origin}`));
+const logger = createLogger(config.logLevel);
+const db = createDb(config);
+
+async function main() {
+    if (config.runMigrations) {
+        const pool = createMigrationPool(config);
+        try {
+            await migrate(pool, { logger });
+        } finally {
+            await pool.end();
         }
-    },
-    credentials: true,
-}));
+    }
 
-initSocket(server, allowedOrigins);
+    const { server, realtime } = createApp({ config, db, logger });
+    // Keep sockets open longer than the platform's load balancer does.
+    server.keepAliveTimeout = 65_000;
+    server.headersTimeout = 66_000;
 
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+    await new Promise((resolve) => server.listen(config.port, '0.0.0.0', resolve));
+    logger.info('listening', { port: config.port, env: config.env, origins: config.clientOrigins });
 
-app.get('/', (req, res) => {
-    res.status(200).json({ status: 'OK', message: 'RFQ Marketplace API root. Use /api/health or /api/auth, /api/rfqs, /api/quotations.' });
+    let stopping = false;
+    const shutdown = async (signal) => {
+        if (stopping) return;
+        stopping = true;
+        logger.info('shutting down', { signal });
+        const force = setTimeout(() => {
+            logger.error('shutdown timed out, forcing exit');
+            process.exit(1);
+        }, config.shutdownTimeoutMs);
+        force.unref();
+        try {
+            await realtime.close();
+            await new Promise((resolve) => {
+                server.close(() => resolve());
+                server.closeIdleConnections?.();
+            });
+            await db.close();
+            process.exit(0);
+        } catch (err) {
+            logger.error('error during shutdown', { error: serializeError(err) });
+            process.exit(1);
+        }
+    };
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+    process.on('SIGINT', () => shutdown('SIGINT'));
+}
+
+process.on('unhandledRejection', (reason) => {
+    logger.error('unhandled rejection', { error: serializeError(reason) });
 });
 
-app.get('/api/health', (req, res) => {
-    res.status(200).json({ status: 'OK', message: 'B2B RFQ Marketplace API is running' });
-});
-
-app.use('/api/auth', authRoutes);
-app.use('/api/rfqs', rfqRoutes);
-app.use('/api/quotations', quotationRoutes);
-app.use(errorHandler);
-
-server.listen(PORT, '0.0.0.0', () => {
-    console.log(
-        `Server running in ${process.env.NODE_ENV || 'development'} mode on port ${PORT}`
-    );
-    console.log(`Accepting requests from: ${CLIENT_URL}`);
+main().catch((err) => {
+    logger.error('failed to start', { error: serializeError(err) });
+    process.exit(1);
 });

@@ -1,0 +1,33 @@
+# Local stack: Postgres + API.   JWT_SECRET=$(openssl rand -base64 48) docker compose up --build
+# The web app runs separately:   cd client && npm run dev
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: rfq
+      POSTGRES_PASSWORD: rfq_local_only
+      POSTGRES_DB: rfq
+    volumes:
+      - rfq-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rfq -d rfq"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://rfq:rfq_local_only@db:5432/rfq
+      DATABASE_SSL: disable
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET (32+ characters) before starting}
+      CLIENT_URL: http://localhost:5173
+      TRUST_PROXY: "0"
+    ports:
+      - "5000:5000"
+
+volumes:
+  rfq-data:

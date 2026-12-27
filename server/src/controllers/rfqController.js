@@ -1,310 +1,138 @@
-import prisma from '../lib/prisma.js';
-import { broadcastRole, broadcastAll } from '../sockets/index.js';
+import { conflict, forbidden, notFound } from '../errors.js';
+import { parseId } from '../validators/index.js';
 
-export const getAllRfqs = async (req, res, next) => {
-  try {
-    const { search, category, status, sortBy = 'createdAt', order = 'desc', page = '1', limit = '12' } = req.query;
+const BUYER_PUBLIC = { id: true, companyName: true, name: true };
+const BUYER_CONTACT = { id: true, companyName: true, name: true, email: true, phone: true };
+const SUPPLIER_CONTACT = { id: true, companyName: true, name: true, email: true, phone: true };
+const MAX_BUYER_RFQS = 500;
 
-    const pageNum = Math.max(1, parseInt(page, 10) || 1);
-    const limitNum = Math.max(1, Math.min(50, parseInt(limit, 10) || 12));
-    const skip = (pageNum - 1) * limitNum;
-
-    const where = {};
-    if (status && status !== 'ALL') {
-      where.status = status;
-    }
-    if (category && category !== 'ALL') {
-      where.category = category;
-    }
-    if (search && search.trim() !== '') {
-      const q = search.trim();
-      where.OR = [
-        { title: { contains: q } },
-        { description: { contains: q } },
-        { deliveryLocation: { contains: q } },
-      ];
+export function rfqController({ prisma, realtime }) {
+    /** Loads an RFQ and checks the signed-in buyer owns it. */
+    async function ownedRfq(req) {
+        const id = parseId(req.params.id, 'RFQ ID');
+        const rfq = await prisma.rFQ.findUnique({ where: { id } });
+        if (!rfq) throw notFound('RFQ');
+        if (rfq.buyerId !== req.user.id) throw forbidden('You do not own this RFQ.');
+        return rfq;
     }
 
-    const [total, rfqs] = await Promise.all([
-      prisma.rFQ.count({ where }),
-      prisma.rFQ.findMany({
-        where,
-        skip,
-        take: limitNum,
-        orderBy: {
-          [sortBy]: order === 'asc' ? 'asc' : 'desc',
+    return {
+        async list(req, res) {
+            const { search, category, status, sortBy, order, page, limit } = req.validatedQuery;
+
+            const where = {};
+            if (status && status !== 'ALL') where.status = status;
+            if (category && category !== 'ALL') where.category = category;
+            if (search) {
+                where.OR = ['title', 'description', 'deliveryLocation'].map((field) => ({
+                    [field]: { contains: search, mode: 'insensitive' },
+                }));
+            }
+
+            const [total, rfqs] = await Promise.all([
+                prisma.rFQ.count({ where }),
+                prisma.rFQ.findMany({
+                    where,
+                    skip: (page - 1) * limit,
+                    take: limit,
+                    // `id` breaks ties so pages never repeat or skip a row.
+                    orderBy: [{ [sortBy]: order }, { id: 'desc' }],
+                    include: { buyer: { select: BUYER_PUBLIC }, _count: { select: { quotations: true } } },
+                }),
+            ]);
+
+            let items = rfqs;
+            if (req.user?.role === 'SUPPLIER' && rfqs.length) {
+                const mine = await prisma.quotation.findMany({
+                    where: { supplierId: req.user.id, rfqId: { in: rfqs.map((r) => r.id) } },
+                    select: { id: true, rfqId: true, status: true, price: true },
+                });
+                const byRfq = new Map(mine.map((q) => [q.rfqId, q]));
+                items = rfqs.map((r) => ({ ...r, myQuotation: byRfq.get(r.id) || null }));
+            }
+
+            res.status(200).json({
+                success: true,
+                data: { rfqs: items, pagination: { total, page, limit, totalPages: Math.ceil(total / limit) } },
+            });
         },
-        include: {
-          buyer: {
-            select: {
-              id: true,
-              companyName: true,
-              name: true,
-            },
-          },
-          _count: {
-            select: { quotations: true },
-          },
+
+        async get(req, res) {
+            const id = parseId(req.params.id, 'RFQ ID');
+            const rfq = await prisma.rFQ.findUnique({
+                where: { id },
+                include: {
+                    // Contact details are for signed-in users only.
+                    buyer: { select: req.user ? BUYER_CONTACT : BUYER_PUBLIC },
+                    _count: { select: { quotations: true } },
+                },
+            });
+            if (!rfq) throw notFound('RFQ');
+
+            let quotations = [];
+            let myQuotation = null;
+            if (req.user?.id === rfq.buyerId) {
+                quotations = await prisma.quotation.findMany({
+                    where: { rfqId: id },
+                    include: { supplier: { select: SUPPLIER_CONTACT } },
+                    orderBy: [{ price: 'asc' }, { id: 'asc' }],
+                });
+            } else if (req.user?.role === 'SUPPLIER') {
+                myQuotation = await prisma.quotation.findUnique({
+                    where: { rfqId_supplierId: { rfqId: id, supplierId: req.user.id } },
+                });
+            }
+
+            res.status(200).json({ success: true, data: { rfq, quotations, myQuotation } });
         },
-      }),
-    ]);
 
-    let responseRfqs = rfqs;
-    if (req.user?.role === 'SUPPLIER') {
-      const supplierId = req.user.id;
-      const rfqIds = rfqs.map((rfq) => rfq.id);
-
-      const myQuotations = await prisma.quotation.findMany({
-        where: {
-          supplierId,
-          rfqId: { in: rfqIds },
+        async create(req, res) {
+            const { deadline, ...rest } = req.body;
+            const rfq = await prisma.rFQ.create({
+                data: { ...rest, targetBudget: rest.targetBudget ?? null, deadline: new Date(deadline), status: 'OPEN', buyerId: req.user.id },
+                include: { buyer: { select: BUYER_PUBLIC } },
+            });
+            realtime.broadcastRole('SUPPLIER', 'rfq_created', {
+                message: `New RFQ posted: "${rfq.title}" in ${rfq.category}`,
+                rfq,
+            });
+            res.status(201).json({ success: true, message: 'RFQ created successfully.', data: { rfq } });
         },
-        select: {
-          rfqId: true,
-          status: true,
-          id: true,
-          price: true,
+
+        async update(req, res) {
+            const existing = await ownedRfq(req);
+            if (existing.status === 'AWARDED') throw conflict('An awarded RFQ can no longer be edited.');
+
+            const { deadline, ...rest } = req.body;
+            const rfq = await prisma.rFQ.update({
+                where: { id: existing.id },
+                data: { ...rest, ...(deadline ? { deadline: new Date(deadline) } : {}) },
+            });
+            realtime.broadcastAll('rfq_updated', { id: rfq.id, title: rfq.title, status: rfq.status });
+            res.status(200).json({ success: true, message: 'RFQ updated successfully.', data: { rfq } });
         },
-      });
 
-      const quoteByRfqId = new Map(myQuotations.map((q) => [q.rfqId, q]));
-      responseRfqs = rfqs.map((rfq) => ({
-        ...rfq,
-        myQuotation: quoteByRfqId.get(rfq.id) || null,
-      }));
-    }
-
-    res.status(200).json({
-      success: true,
-      data: {
-        rfqs: responseRfqs,
-        pagination: {
-          total,
-          page: pageNum,
-          limit: limitNum,
-          totalPages: Math.ceil(total / limitNum),
+        async remove(req, res) {
+            const existing = await ownedRfq(req);
+            if (existing.status === 'AWARDED') {
+                throw conflict('An awarded RFQ is part of your purchasing record and cannot be deleted. Close it instead.');
+            }
+            await prisma.rFQ.delete({ where: { id: existing.id } });
+            realtime.broadcastAll('rfq_deleted', { id: existing.id });
+            res.status(200).json({ success: true, message: 'RFQ deleted successfully.' });
         },
-      },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
 
-export const getRfqById = async (req, res, next) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    if (isNaN(id)) {
-      return res.status(400).json({ success: false, message: 'Invalid RFQ ID.' });
-    }
-
-    const currentUserId = req.user?.id;
-    const currentUserRole = req.user?.role;
-
-    const rfq = await prisma.rFQ.findUnique({
-      where: { id },
-      include: {
-        buyer: {
-          select: {
-            id: true,
-            name: true,
-            companyName: true,
-            email: true,
-            phone: true,
-          },
+        async mine(req, res) {
+            const rfqs = await prisma.rFQ.findMany({
+                where: { buyerId: req.user.id },
+                orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+                take: MAX_BUYER_RFQS,
+                include: {
+                    _count: { select: { quotations: true } },
+                    quotations: { select: { id: true, price: true, status: true } },
+                },
+            });
+            res.status(200).json({ success: true, data: { rfqs } });
         },
-        _count: {
-          select: { quotations: true },
-        },
-      },
-    });
-
-    if (!rfq) {
-      return res.status(404).json({ success: false, message: 'RFQ not found.' });
-    }
-
-    let quotations = [];
-    let myQuotation = null;
-
-    if (currentUserId && Number(rfq.buyerId) === Number(currentUserId)) {
-      quotations = await prisma.quotation.findMany({
-        where: { rfqId: id },
-        include: {
-          supplier: {
-            select: {
-              id: true,
-              name: true,
-              companyName: true,
-              email: true,
-              phone: true,
-            },
-          },
-        },
-        orderBy: { price: 'asc' },
-      });
-    } else if (currentUserId && currentUserRole === 'SUPPLIER') {
-      myQuotation = await prisma.quotation.findUnique({
-        where: {
-          rfqId_supplierId: {
-            rfqId: id,
-            supplierId: currentUserId,
-          },
-        },
-      });
-    }
-
-    res.status(200).json({
-      success: true,
-      data: {
-        rfq,
-        quotations,
-        myQuotation,
-      },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const createRfq = async (req, res, next) => {
-  try {
-    const buyerId = req.user.id;
-    const { title, description, category, quantity, unit, deliveryLocation, deadline, targetBudget } = req.body;
-
-    const newRfq = await prisma.rFQ.create({
-      data: {
-        title,
-        description,
-        category,
-        quantity: parseInt(quantity, 10),
-        unit,
-        deliveryLocation,
-        deadline: new Date(deadline),
-        targetBudget: targetBudget ? parseFloat(targetBudget) : null,
-        status: 'OPEN',
-        buyerId,
-      },
-      include: {
-        buyer: {
-          select: {
-            id: true,
-            companyName: true,
-            name: true,
-          },
-        },
-      },
-    });
-    broadcastRole('SUPPLIER', 'rfq_created', {
-      message: `New RFQ posted: "${newRfq.title}" in ${newRfq.category}`,
-      rfq: newRfq,
-    });
-
-    res.status(201).json({
-      success: true,
-      message: 'RFQ created successfully.',
-      data: { rfq: newRfq },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const updateRfq = async (req, res, next) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const buyerId = req.user.id;
-
-    const rfq = await prisma.rFQ.findUnique({ where: { id } });
-    if (!rfq) {
-      return res.status(404).json({ success: false, message: 'RFQ not found.' });
-    }
-
-    if (rfq.buyerId !== buyerId) {
-      return res.status(403).json({ success: false, message: 'Forbidden. You do not own this RFQ.' });
-    }
-
-    const { title, description, category, quantity, unit, deliveryLocation, deadline, targetBudget, status } = req.body;
-
-    const updatedRfq = await prisma.rFQ.update({
-      where: { id },
-      data: {
-        ...(title && { title }),
-        ...(description && { description }),
-        ...(category && { category }),
-        ...(quantity && { quantity: parseInt(quantity, 10) }),
-        ...(unit && { unit }),
-        ...(deliveryLocation && { deliveryLocation }),
-        ...(deadline && { deadline: new Date(deadline) }),
-        ...(targetBudget !== undefined && { targetBudget: targetBudget ? parseFloat(targetBudget) : null }),
-        ...(status && { status }),
-      },
-    });
-
-    broadcastAll('rfq_updated', updatedRfq);
-
-    res.status(200).json({
-      success: true,
-      message: 'RFQ updated successfully.',
-      data: { rfq: updatedRfq },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const deleteRfq = async (req, res, next) => {
-  try {
-    const id = parseInt(req.params.id, 10);
-    const buyerId = req.user.id;
-
-    const rfq = await prisma.rFQ.findUnique({ where: { id } });
-    if (!rfq) {
-      return res.status(404).json({ success: false, message: 'RFQ not found.' });
-    }
-
-    if (Number(rfq.buyerId) !== Number(buyerId)) {
-      return res.status(403).json({ success: false, message: 'Forbidden. You do not own this RFQ.' });
-    }
-
-    await prisma.rFQ.delete({ where: { id } });
-
-    broadcastAll('rfq_deleted', { id });
-
-    res.status(200).json({
-      success: true,
-      message: 'RFQ deleted successfully.',
-    });
-  } catch (error) {
-    next(error);
-  }
-};
-
-export const getBuyerRfqs = async (req, res, next) => {
-  try {
-    const buyerId = req.user.id;
-
-    const rfqs = await prisma.rFQ.findMany({
-      where: { buyerId },
-      orderBy: { createdAt: 'desc' },
-      include: {
-        _count: {
-          select: { quotations: true },
-        },
-        quotations: {
-          select: {
-            id: true,
-            price: true,
-            status: true,
-          },
-        },
-      },
-    });
-
-    res.status(200).json({
-      success: true,
-      data: { rfqs },
-    });
-  } catch (error) {
-    next(error);
-  }
-};
+    };
+}

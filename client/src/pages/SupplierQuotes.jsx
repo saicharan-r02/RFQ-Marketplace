@@ -1,195 +1,153 @@
-import { useState, useEffect } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
-import API from '../api/api';
+import API, { errorMessage } from '../api/api';
 import { useSocket } from '../context/SocketContext';
-import { FileText, Building2, ExternalLink, Clock, CheckCircle2, XCircle, DollarSign, Truck } from 'lucide-react';
-import SupplierAnalyticsCharts from '../components/SupplierAnalyticsCharts';
+import { EmptyState, PageHeader, StatusBadge, Stats } from '../components/ui';
+import { PageLoading } from '../components/ProtectedRoute';
+import { vsTarget } from '../floor/rank';
+import { count, money, shortDate, weeklyCounts } from '../lib/format';
+
+const SupplierAnalyticsCharts = lazy(() => import('../components/SupplierAnalyticsCharts'));
+
+const FILTERS = [
+    ['ALL', 'All'],
+    ['PENDING', 'Pending'],
+    ['ACCEPTED', 'Accepted'],
+    ['REJECTED', 'Rejected'],
+];
+
+// Your price as a bar, with the buyer's budget as the gold mark on it.
+function BudgetBar({ price, target }) {
+    const diff = vsTarget(price, target);
+    if (!diff) return <span className="text-muted">No budget stated</span>;
+    const max = Math.max(price, target) * 1.08;
+    return (
+        <div className="min-w-32">
+            <div className="relative h-2.5 bg-sunken" aria-hidden="true">
+                <span className="absolute inset-y-0 left-0" style={{ width: `${(price / max) * 100}%`, background: diff.over ? 'var(--color-bad)' : 'var(--color-brand)' }} />
+                <span className="absolute -inset-y-1 w-[3px]" style={{ left: `${(target / max) * 100}%`, background: 'var(--color-gold)' }} />
+            </div>
+            <p className={`text-xs font-bold mt-1.5 ${diff.over ? 'text-bad' : 'text-ok'}`}>{diff.text}</p>
+        </div>
+    );
+}
 
 export default function SupplierQuotes() {
     const { socket } = useSocket();
     const [quotes, setQuotes] = useState([]);
     const [loading, setLoading] = useState(true);
-    const [quoteFilter, setQuoteFilter] = useState('ALL');
+    const [error, setError] = useState('');
+    const [filter, setFilter] = useState('ALL');
 
-    const acceptedCount = quotes.filter((q) => q.status === 'ACCEPTED').length;
-    const rejectedCount = quotes.filter((q) => q.status === 'REJECTED').length;
-    const pendingCount = quotes.filter((q) => q.status === 'PENDING').length;
-    const visibleQuotes = quotes.filter((q) => quoteFilter === 'ALL' || q.status === quoteFilter);
-
-    const fetchMyQuotes = async () => {
+    const load = useCallback(async () => {
         try {
-            setLoading(true);
             const res = await API.get('/quotations/my-quotes');
             setQuotes(res.data.data.quotations || []);
+            setError('');
         } catch (err) {
-            console.error('Failed to load supplier quotes', err);
+            setError(errorMessage(err, 'Could not load your quotations.'));
         } finally {
             setLoading(false);
         }
-    };
-
-    useEffect(() => {
-        fetchMyQuotes();
     }, []);
 
     useEffect(() => {
-    if (!socket) {
-        return;
-    }
-    const handleQuotationStatusUpdated = (data) => {
-        console.log(
-            'SupplierQuotes: realtime quotation update',
-            data
-        );
-        fetchMyQuotes();
-    };
-    socket.on(
-        'quotation_status_updated',
-        handleQuotationStatusUpdated
-    );
-    return () => {
-        socket.off(
-            'quotation_status_updated',
-            handleQuotationStatusUpdated
-        );
-    };
-}, [socket]);
+        load();
+    }, [load]);
 
-    const getStatusBadge = (status) => {
-        switch (status) {
-            case 'ACCEPTED':
-                return (
-                    <span className="flex items-center gap-1 px-3 py-1 text-xs font-semibold bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 rounded-full">
-                        <CheckCircle2 className="w-3.5 h-3.5" />
-                        Accepted / Won!
-                    </span>
-                );
-            case 'REJECTED':
-                return (
-                    <span className="flex items-center gap-1 px-3 py-1 text-xs font-semibold bg-rose-500/15 text-rose-400 border border-rose-500/30 rounded-full">
-                        <XCircle className="w-3.5 h-3.5" />
-                        Not Selected
-                    </span>
-                );
-            default:
-                return (
-                    <span className="flex items-center gap-1 px-3 py-1 text-xs font-semibold bg-amber-500/15 text-amber-400 border border-amber-500/30 rounded-full">
-                        <Clock className="w-3.5 h-3.5" />
-                        Under Review
-                    </span>
-                );
-        }
-    };
+    useEffect(() => {
+        if (!socket) return undefined;
+        socket.on('quotation_status_updated', load);
+        return () => socket.off('quotation_status_updated', load);
+    }, [socket, load]);
+
+    const totals = useMemo(() => {
+        const by = (s) => quotes.filter((q) => q.status === s).length;
+        return { all: quotes.length, pending: by('PENDING'), accepted: by('ACCEPTED'), rejected: by('REJECTED') };
+    }, [quotes]);
+    const visible = quotes.filter((q) => filter === 'ALL' || q.status === filter);
+
+    if (loading) return <PageLoading label="Loading your quotations" />;
 
     return (
-        <div className="space-y-8">
+        <div className="space-y-6">
+            <PageHeader title="My bids" subtitle="Every price you have sent, and where it stands." />
 
-            <div>
-                <h1 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">My Quotations</h1>
-                <p className="text-sm text-slate-400 mt-1">Track the status and details of all quotation proposals you have submitted</p>
-            </div>
+            {error && <div className="alert alert-bad" role="alert">{error}</div>}
 
-            {!loading && quotes.length > 0 && <SupplierAnalyticsCharts quotes={quotes} />}
+            <Stats
+                items={[
+                    { label: 'Quotations sent', value: count(totals.all), hint: 'Last 10 weeks', spark: weeklyCounts(quotes), sparkLabel: 'Quotations sent per week, last 10 weeks' },
+                    { label: 'Waiting', value: count(totals.pending), hint: 'Buyer has not decided' },
+                    { label: 'Won', value: count(totals.accepted), hint: totals.accepted + totals.rejected ? `${Math.round((totals.accepted / (totals.accepted + totals.rejected)) * 100)}% of decided` : 'No decisions yet' },
+                    { label: 'Not selected', value: count(totals.rejected), hint: 'Awarded elsewhere or declined' },
+                ]}
+            />
 
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                <button onClick={() => setQuoteFilter('ALL')} className={`rounded-2xl border p-3 text-left transition ${quoteFilter === 'ALL' ? 'bg-indigo-600/25 border-indigo-500 text-white' : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:text-white'}`}>
-                    <div className="text-[11px] uppercase tracking-wide text-slate-500">All</div>
-                    <div className="text-sm font-bold mt-1">{quotes.length}</div>
-                </button>
-                <button onClick={() => setQuoteFilter('ACCEPTED')} className={`rounded-2xl border p-3 text-left transition ${quoteFilter === 'ACCEPTED' ? 'bg-emerald-600/25 border-emerald-500 text-white' : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:text-white'}`}>
-                    <div className="text-[11px] uppercase tracking-wide text-slate-500">Accepted</div>
-                    <div className="text-sm font-bold mt-1 text-emerald-400">{acceptedCount}</div>
-                </button>
-                <button onClick={() => setQuoteFilter('REJECTED')} className={`rounded-2xl border p-3 text-left transition ${quoteFilter === 'REJECTED' ? 'bg-rose-600/25 border-rose-500 text-white' : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:text-white'}`}>
-                    <div className="text-[11px] uppercase tracking-wide text-slate-500">Rejected</div>
-                    <div className="text-sm font-bold mt-1 text-rose-400">{rejectedCount}</div>
-                </button>
-                <button onClick={() => setQuoteFilter('PENDING')} className={`rounded-2xl border p-3 text-left transition ${quoteFilter === 'PENDING' ? 'bg-amber-600/25 border-amber-500 text-white' : 'bg-slate-900/60 border-slate-800 text-slate-300 hover:text-white'}`}>
-                    <div className="text-[11px] uppercase tracking-wide text-slate-500">Pending</div>
-                    <div className="text-sm font-bold mt-1 text-amber-400">{pendingCount}</div>
-                </button>
-            </div>
-
-            {loading ? (
-                <div className="py-20 flex justify-center">
-                    <div className="animate-spin rounded-full h-10 w-10 border-t-2 border-b-2 border-indigo-500"></div>
-                </div>
-            ) : visibleQuotes.length === 0 ? (
-                <div className="text-center py-20 bg-slate-900/40 border border-slate-800/80 rounded-3xl p-8">
-                    <FileText className="w-12 h-12 text-slate-600 mx-auto mb-3" />
-                    <h3 className="text-base font-semibold text-slate-200">No Quotations Submitted Yet</h3>
-                    <p className="text-xs text-slate-400 mt-1 max-w-sm mx-auto">
-                        Explore the RFQ Marketplace to find opportunities and submit your business proposals.
-                    </p>
-                    <Link
-                        to="/supplier/marketplace"
-                        className="inline-flex items-center gap-2 mt-5 px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium rounded-xl transition cursor-pointer"
-                    >
-                        Explore Marketplace
-                    </Link>
-                </div>
+            {quotes.length === 0 ? (
+                <EmptyState title="You have not sent a quotation yet">
+                    Open requests are listed in the marketplace.
+                    <div className="mt-4"><Link to="/supplier/marketplace" className="btn btn-primary">Browse the marketplace</Link></div>
+                </EmptyState>
             ) : (
-                <div className="space-y-4">
-                    {visibleQuotes.map((q) => (
-                        <div
-                            key={q.id}
-                            className="bg-slate-900/90 border border-slate-800 rounded-2xl p-5 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-5 shadow-lg transition hover:border-slate-700"
-                        >
-
-                            <div className="space-y-2">
-                                <div className="flex items-center gap-3">
-                                    <span className="text-[11px] font-semibold text-indigo-400 uppercase tracking-wider bg-indigo-950/50 px-2.5 py-0.5 rounded-lg border border-indigo-800/40">
-                                        {q.rfq?.category}
-                                    </span>
-                                    <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                                        <Building2 className="w-3.5 h-3.5 text-slate-500" />
-                                        <span>Buyer: <strong className="text-slate-200">{q.rfq?.buyer?.companyName}</strong></span>
-                                    </div>
-                                </div>
-
-                                <h3 className="text-lg font-bold text-white">
-                                    {q.rfq?.title}
-                                </h3>
-
-                                {q.notes && (
-                                    <p className="text-xs text-slate-400 italic bg-slate-800/40 p-2.5 rounded-xl border border-slate-800 max-w-xl">
-                                        "{q.notes}"
-                                    </p>
-                                )}
-                            </div>
-                            <div className="flex flex-wrap sm:flex-nowrap items-center gap-6 pt-4 md:pt-0 border-t md:border-t-0 border-slate-800">
-
-                                <div className="text-left sm:text-right">
-                                    <div className="text-xs text-slate-500">Your Bid Price</div>
-                                    <div className="text-xl font-bold text-emerald-400 flex items-center gap-0.5">
-                                        <DollarSign className="w-4 h-4 -mr-1" />
-                                        {Number(q.price).toLocaleString()}
-                                    </div>
-                                    <div className="text-[11px] text-slate-400 flex items-center gap-1 mt-0.5">
-                                        <Truck className="w-3 h-3 text-slate-500" />
-                                        {q.deliveryDays} Days Lead Time
-                                    </div>
-                                </div>
-
-                                <div className="flex flex-col items-end gap-2">
-                                    {getStatusBadge(q.status)}
-
-                                    <Link
-                                        to={`/rfqs/${q.rfq?.id}`}
-                                        className="flex items-center gap-1 text-xs text-indigo-400 hover:text-indigo-300 font-medium transition mt-1"
-                                    >
-                                        <span>View RFQ</span>
-                                        <ExternalLink className="w-3.5 h-3.5" />
-                                    </Link>
-                                </div>
-
-                            </div>
-
+                <section aria-labelledby="quotes-title" className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                        <h2 id="quotes-title" className="text-lg">Quotations</h2>
+                        <div className="tabs" role="tablist" aria-label="Filter by status">
+                            {FILTERS.map(([value, label]) => (
+                                <button key={value} type="button" role="tab" aria-selected={filter === value} className="tab" onClick={() => setFilter(value)}>
+                                    {label}
+                                </button>
+                            ))}
                         </div>
-                    ))}
-                </div>
+                    </div>
+
+                    {visible.length === 0 ? (
+                        <EmptyState title="Nothing in this view">No quotations have this status.</EmptyState>
+                    ) : (
+                        <div className="panel table-wrap">
+                            <table className="data">
+                                <thead>
+                                    <tr>
+                                        <th scope="col">Request</th>
+                                        <th scope="col">Buyer</th>
+                                        <th scope="col" className="num">Your price</th>
+                                        <th scope="col">Against budget</th>
+                                        <th scope="col" className="num">Delivery</th>
+                                        <th scope="col">Sent</th>
+                                        <th scope="col">Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {visible.map((q) => (
+                                        <tr key={q.id}>
+                                            <td className="max-w-80">
+                                                <Link to={`/rfqs/${q.rfq?.id}`} className="font-semibold text-ink hover:text-brand">{q.rfq?.title}</Link>
+                                                <div className="text-xs text-muted">{q.rfq?.category}</div>
+                                            </td>
+                                            <td>{q.rfq?.buyer?.companyName}</td>
+                                            <td className="num font-semibold">{money(q.price)}</td>
+                                            <td><BudgetBar price={q.price} target={q.rfq?.targetBudget} /></td>
+                                            <td className="num">{q.deliveryDays} days</td>
+                                            <td>{shortDate(q.createdAt)}</td>
+                                            <td>
+                                                <StatusBadge status={q.status} />
+                                                {q.status === 'PENDING' && q.rfq?.status !== 'OPEN' && <div className="text-xs text-muted mt-0.5">RFQ {q.rfq.status.toLowerCase()}</div>}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </section>
             )}
 
+            {quotes.length > 0 && (
+                <Suspense fallback={<p className="text-sm text-muted" role="status">Loading insights…</p>}>
+                    <SupplierAnalyticsCharts quotes={quotes} />
+                </Suspense>
+            )}
         </div>
     );
 }

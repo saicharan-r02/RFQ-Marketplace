@@ -1,7 +1,9 @@
 import { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
-import API from '../api/api';
-import { ArrowLeft, PlusCircle, AlertCircle } from 'lucide-react';
+import API, { errorMessage, fieldErrors } from '../api/api';
+import { PageHeader } from '../components/ui';
+import LotCard, { Crates, TimeLeft } from '../components/LotCard';
+import { useAuth } from '../context/AuthContext';
 
 const CATEGORIES = [
     'Electronics & Semiconductors',
@@ -15,244 +17,143 @@ const CATEGORIES = [
     'Healthcare & Medical Supplies',
     'Other Services',
 ];
-
 const UNITS = ['Units', 'Pieces', 'Tons', 'Kilograms', 'Liters', 'Meters', 'Boxes', 'Hours'];
+
+// Local calendar date as YYYY-MM-DD. (toISOString() is UTC and can be a day off.)
+const localDate = (offsetDays = 0) => {
+    const d = new Date();
+    d.setDate(d.getDate() + offsetDays);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+};
+
+function Field({ id, label, error, hint, children, className = '' }) {
+    return (
+        <div className={className}>
+            <label htmlFor={id} className="label">{label}</label>
+            {children}
+            {hint && !error && <p className="hint">{hint}</p>}
+            {error && <p id={`${id}-error`} className="field-error">{error}</p>}
+        </div>
+    );
+}
 
 export default function CreateRfq() {
     const navigate = useNavigate();
-    const tomorrow = new Date();
-    tomorrow.setDate(tomorrow.getDate() + 1);
-    const minDateString = tomorrow.toISOString().split('T')[0];
-
-    const [formData, setFormData] = useState({
+    const { user } = useAuth();
+    const [now] = useState(() => new Date().toISOString());
+    const [form, setForm] = useState({
         title: '',
         description: '',
         category: CATEGORIES[0],
         quantity: '',
         unit: 'Units',
         deliveryLocation: '',
-        deadline: minDateString,
+        deadline: localDate(14),
         targetBudget: '',
     });
-
     const [error, setError] = useState('');
-    const [isSubmitting, setIsSubmitting] = useState(false);
+    const [errors, setErrors] = useState({});
+    const [submitting, setSubmitting] = useState(false);
 
-    const handleChange = (e) => {
-        setFormData({ ...formData, [e.target.name]: e.target.value });
-    };
+    const props = (key) => ({
+        id: key,
+        value: form[key],
+        onChange: (e) => setForm((f) => ({ ...f, [key]: e.target.value })),
+        className: 'input',
+        'aria-invalid': errors[key] ? 'true' : undefined,
+        'aria-describedby': errors[key] ? `${key}-error` : undefined,
+    });
 
     const handleSubmit = async (e) => {
         e.preventDefault();
         setError('');
-        setIsSubmitting(true);
-
+        setErrors({});
+        setSubmitting(true);
         try {
-            const payload = {
-                ...formData,
-                quantity: parseInt(formData.quantity, 10),
-                targetBudget: formData.targetBudget ? parseFloat(formData.targetBudget) : null,
-            };
-
-            await API.post('/rfqs', payload);
+            await API.post('/rfqs', {
+                title: form.title,
+                description: form.description,
+                category: form.category,
+                quantity: Number(form.quantity),
+                unit: form.unit,
+                deliveryLocation: form.deliveryLocation,
+                // The request stays open until the end of the chosen day, local time.
+                deadline: new Date(`${form.deadline}T23:59:59`).toISOString(),
+                targetBudget: form.targetBudget === '' ? null : Number(form.targetBudget),
+            });
             navigate('/buyer/dashboard');
         } catch (err) {
-            const msg = err.response?.data?.errors?.[0]?.message || err.response?.data?.message || 'Failed to create RFQ.';
-            setError(msg);
-        } finally {
-            setIsSubmitting(false);
+            const fields = fieldErrors(err);
+            setErrors(fields);
+            setError(Object.keys(fields).length ? 'Check the fields marked below.' : errorMessage(err, 'Could not create the RFQ.'));
+            setSubmitting(false);
         }
     };
 
     return (
-        <div className="max-w-3xl mx-auto py-4">
+        <div className="space-y-6">
+            <PageHeader title="Create an RFQ" subtitle="Describe what you need. Suppliers send quotations, and you compare them on your dashboard.">
+                <Link to="/buyer/dashboard" className="btn btn-secondary">Cancel</Link>
+            </PageHeader>
 
-            <Link
-                to="/buyer/dashboard"
-                className="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-white mb-6 transition"
-            >
-                <ArrowLeft className="w-4 h-4" />
-                Back to Dashboard
-            </Link>
+            <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_21rem] items-start">
+            <form onSubmit={handleSubmit} className="panel panel-body space-y-5" noValidate>
+                {error && <div className="alert alert-bad" role="alert">{error}</div>}
 
-            <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-6 sm:p-10 shadow-2xl backdrop-blur-xl">
-                <div className="flex items-center gap-3 mb-6">
-                    <div className="w-10 h-10 rounded-xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
-                        <PlusCircle className="w-5 h-5" />
-                    </div>
-                    <div>
-                        <h1 className="text-xl sm:text-2xl font-bold text-white tracking-tight">Post a Request for Quotation</h1>
-                        <p className="text-xs sm:text-sm text-slate-400 mt-0.5">Submit your requirements to receive competitive bids from suppliers</p>
-                    </div>
+                <Field id="title" label="What do you need?" error={errors.title} hint="For example: 5,000 lithium-ion battery cells, 18650 format.">
+                    <input {...props('title')} type="text" required maxLength={150} />
+                </Field>
+
+                <Field id="description" label="Specifications" error={errors.description} hint="Materials, standards, certificates, packaging, anything a supplier needs to price it.">
+                    <textarea {...props('description')} required maxLength={4000} />
+                </Field>
+
+                <div className="grid sm:grid-cols-2 gap-4">
+                    <Field id="category" label="Category" error={errors.category}>
+                        <select {...props('category')}>
+                            {CATEGORIES.map((c) => <option key={c}>{c}</option>)}
+                        </select>
+                    </Field>
+                    <Field id="deliveryLocation" label="Delivery location" error={errors.deliveryLocation}>
+                        <input {...props('deliveryLocation')} type="text" required maxLength={200} />
+                    </Field>
                 </div>
 
-                {error && (
-                    <div className="mb-6 p-4 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-400 text-xs sm:text-sm flex items-center gap-2">
-                        <AlertCircle className="w-5 h-5 shrink-0" />
-                        <span>{error}</span>
-                    </div>
-                )}
-
-                <form onSubmit={handleSubmit} className="space-y-5">
-
-                    <div>
-                        <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                            Product or Service Name *
-                        </label>
-                        <input
-                            type="text"
-                            name="title"
-                            required
-                            value={formData.title}
-                            onChange={handleChange}
-                            placeholder="e.g. 5,000 Units of High-Grade Lithium-ion Batteries"
-                            className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition"
-                        />
-                    </div>
-
-                    <div>
-                        <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                            Industry Category *
-                        </label>
-                        <select
-                            name="category"
-                            value={formData.category}
-                            onChange={handleChange}
-                            className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm focus:outline-none focus:border-indigo-500 transition cursor-pointer"
-                        >
-                            {CATEGORIES.map((c) => (
-                                <option key={c} value={c} className="bg-slate-900 text-white">
-                                    {c}
-                                </option>
-                            ))}
+                <div className="grid sm:grid-cols-3 gap-4">
+                    <Field id="quantity" label="Quantity" error={errors.quantity}>
+                        <input {...props('quantity')} type="number" min="1" step="1" inputMode="numeric" required />
+                    </Field>
+                    <Field id="unit" label="Unit" error={errors.unit}>
+                        <select {...props('unit')}>
+                            {UNITS.map((u) => <option key={u}>{u}</option>)}
                         </select>
-                    </div>
+                    </Field>
+                    <Field id="targetBudget" label="Target budget (USD)" error={errors.targetBudget} hint="Optional. Suppliers can see it.">
+                        <input {...props('targetBudget')} type="number" min="0.01" step="0.01" inputMode="decimal" />
+                    </Field>
+                </div>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                                Quantity *
-                            </label>
-                            <input
-                                type="number"
-                                name="quantity"
-                                required
-                                min="1"
-                                value={formData.quantity}
-                                onChange={handleChange}
-                                placeholder="1000"
-                                className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition"
-                            />
-                        </div>
+                <Field id="deadline" label="Accept quotations until" error={errors.deadline} className="sm:max-w-xs">
+                    <input {...props('deadline')} type="date" min={localDate(0)} required />
+                </Field>
 
-                        <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                                Measurement Unit *
-                            </label>
-                            <select
-                                name="unit"
-                                value={formData.unit}
-                                onChange={handleChange}
-                                className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm focus:outline-none focus:border-indigo-500 transition cursor-pointer"
-                            >
-                                {UNITS.map((u) => (
-                                    <option key={u} value={u} className="bg-slate-900 text-white">
-                                        {u}
-                                    </option>
-                                ))}
-                            </select>
-                        </div>
-                    </div>
+                <div className="flex justify-end gap-2 pt-2 border-t border-line">
+                    <button type="submit" disabled={submitting} className="btn btn-primary mt-4">
+                        {submitting ? 'Posting…' : 'Put it on the floor'}
+                    </button>
+                </div>
+            </form>
 
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                        <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                                Delivery Location *
-                            </label>
-                            <input
-                                type="text"
-                                name="deliveryLocation"
-                                required
-                                value={formData.deliveryLocation}
-                                onChange={handleChange}
-                                placeholder="e.g. Austin, Texas (Facility Port #3)"
-                                className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition"
-                            />
-                        </div>
-
-                        <div>
-                            <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                                Quotation Submission Deadline *
-                            </label>
-                            <input
-                                type="date"
-                                name="deadline"
-                                required
-                                min={minDateString}
-                                value={formData.deadline}
-                                onChange={handleChange}
-                                className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm focus:outline-none focus:border-indigo-500 transition cursor-pointer"
-                            />
-                        </div>
-                    </div>
-
-                    <div>
-                        <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                            Target Budget in USD (Optional)
-                        </label>
-                        <input
-                            type="number"
-                            name="targetBudget"
-                            min="0"
-                            step="0.01"
-                            value={formData.targetBudget}
-                            onChange={handleChange}
-                            placeholder="e.g. 50000"
-                            className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition"
-                        />
-                    </div>
-
-                    <div>
-                        <label className="block text-xs font-semibold text-slate-300 mb-1.5 uppercase tracking-wider">
-                            Detailed Specifications / Scope of Work *
-                        </label>
-                        <textarea
-                            name="description"
-                            required
-                            rows="4"
-                            value={formData.description}
-                            onChange={handleChange}
-                            placeholder="Provide technical specifications, quality standards (ISO), packaging requirements, or delivery schedule preferences..."
-                            className="w-full px-4 py-2.5 rounded-xl bg-slate-800/70 border border-slate-700 text-white text-sm placeholder-slate-500 focus:outline-none focus:border-indigo-500 transition resize-none leading-relaxed"
-                        ></textarea>
-                    </div>
-
-                    <div className="pt-2 flex justify-end gap-3">
-                        <Link
-                            to="/buyer/dashboard"
-                            className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs sm:text-sm font-medium transition cursor-pointer"
-                        >
-                            Cancel
-                        </Link>
-                        <button
-                            type="submit"
-                            disabled={isSubmitting}
-                            className="px-6 py-2.5 rounded-xl bg-linear-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs sm:text-sm font-medium shadow-lg shadow-indigo-500/25 transition disabled:opacity-50 flex items-center gap-2 cursor-pointer"
-                        >
-                            {isSubmitting ? (
-                                <div className="w-5 h-5 border-2 border-white/30 border-t-white rounded-full animate-spin"></div>
-                            ) : (
-                                <>
-                                    <PlusCircle className="w-4 h-4" />
-                                    <span>Publish RFQ to Marketplace</span>
-                                </>
-                            )}
-                        </button>
-                    </div>
-
-                </form>
+            <aside className="lg:sticky lg:top-4" aria-label="Preview of your lot">
+                <p className="kicker mb-2">How suppliers will see it</p>
+                <LotCard
+                    rfq={{ ...form, quantity: Number(form.quantity) || 0, targetBudget: Number(form.targetBudget) || null, buyer: { companyName: user?.companyName } }}
+                    stage={<Crates total={0} />}
+                >
+                    {form.deadline && <TimeLeft from={now} to={`${form.deadline}T23:59:59`} />}
+                </LotCard>
+            </aside>
             </div>
-
         </div>
     );
 }
